@@ -44,17 +44,17 @@ internal sealed class EscPosImageRenderer
         WriteImage(stream, settings, bitmap, MonochromeMode.Threshold180);
     }
 
-    public void WriteImage(Stream stream, AgentSettings settings, Bitmap source, MonochromeMode mode)
+    public void WriteImage(Stream stream, AgentSettings settings, Bitmap source, MonochromeMode mode, byte alignment = 1)
     {
         var receipt = settings.ReceiptPrinter;
         using var bitmap = ResizeToPrintableWidth(source, receipt.MaxImageWidthDots);
         if (string.Equals(receipt.ImageCommandMode, "esc-star", StringComparison.OrdinalIgnoreCase))
         {
-            WriteEscStar(stream, bitmap, mode);
+            WriteEscStar(stream, bitmap, mode, alignment);
             return;
         }
 
-        WriteGsV0(stream, bitmap, mode);
+        WriteGsV0(stream, bitmap, mode, alignment);
     }
 
     private static Bitmap ResizeToPrintableWidth(Bitmap source, int maxWidthDots)
@@ -65,11 +65,11 @@ internal sealed class EscPosImageRenderer
         return new Bitmap(source, new Size(width, height));
     }
 
-    private static void WriteGsV0(Stream stream, Bitmap bitmap, MonochromeMode mode)
+    private static void WriteGsV0(Stream stream, Bitmap bitmap, MonochromeMode mode, byte alignment)
     {
         var mono = ToMonochrome(bitmap, mode);
         var widthBytes = (bitmap.Width + 7) / 8;
-        Write(stream, 0x1B, 0x61, 0x01);
+        Write(stream, 0x1B, 0x61, alignment);
         Write(stream, 0x1D, 0x76, 0x30, 0x00, (byte)(widthBytes & 0xFF), (byte)((widthBytes >> 8) & 0xFF),
             (byte)(bitmap.Height & 0xFF), (byte)((bitmap.Height >> 8) & 0xFF));
 
@@ -94,10 +94,10 @@ internal sealed class EscPosImageRenderer
         Write(stream, 0x0A, 0x1B, 0x61, 0x00);
     }
 
-    private static void WriteEscStar(Stream stream, Bitmap bitmap, MonochromeMode mode)
+    private static void WriteEscStar(Stream stream, Bitmap bitmap, MonochromeMode mode, byte alignment)
     {
         var mono = ToMonochrome(bitmap, mode);
-        Write(stream, 0x1B, 0x61, 0x01);
+        Write(stream, 0x1B, 0x61, alignment);
         Write(stream, 0x1B, 0x33, 24);
 
         for (var rowOffset = 0; rowOffset < bitmap.Height; rowOffset += 24)

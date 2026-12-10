@@ -1,6 +1,10 @@
+using System.Drawing;
 using System.Text;
 using WorkstationAgent.Configuration;
 using WorkstationAgent.Models;
+using ZXing;
+using ZXing.QrCode;
+using ZXing.QrCode.Internal;
 
 namespace WorkstationAgent.Printing;
 
@@ -44,8 +48,15 @@ internal sealed class EscPosDocumentBuilder
                 case "qr":
                     if (!string.IsNullOrWhiteSpace(block.Content))
                     {
-                        WriteAlign(stream, block.Align ?? "center");
-                        WriteQr(stream, block.Content, block.ModuleSize ?? 5, block.ErrorCorrection ?? 49);
+                        if (settings.ReceiptPrinter.RasterQrCodes)
+                        {
+                            WriteRasterQr(stream, ApplyBlockSettings(settings, block), block);
+                        }
+                        else
+                        {
+                            WriteAlign(stream, block.Align ?? "center");
+                            WriteQr(stream, block.Content, block.ModuleSize ?? 5, block.ErrorCorrection ?? 49);
+                        }
                         WriteAlign(stream, "left");
                         Write(stream, 0x1B, 0x74, Xp58Windows1251CharacterTable);
                     }
@@ -88,15 +99,15 @@ internal sealed class EscPosDocumentBuilder
 
     private static void WriteAlign(Stream stream, string? align)
     {
-        var value = align?.Trim().ToLowerInvariant() switch
-        {
-            "center" => (byte)1,
-            "right" => (byte)2,
-            _ => (byte)0
-        };
-
-        Write(stream, 0x1B, 0x61, value);
+        Write(stream, 0x1B, 0x61, GetAlignment(align));
     }
+
+    private static byte GetAlignment(string? align) => align?.Trim().ToLowerInvariant() switch
+    {
+        "center" => 1,
+        "right" => 2,
+        _ => 0
+    };
 
     private static void WriteEmphasis(Stream stream, bool enabled)
     {
@@ -117,6 +128,49 @@ internal sealed class EscPosDocumentBuilder
         Write(stream, 0x1D, 0x28, 0x6B, (byte)(storeLength & 0xFF), (byte)((storeLength >> 8) & 0xFF), 0x31, 0x50, 0x30);
         stream.Write(data, 0, data.Length);
         Write(stream, 0x1D, 0x28, 0x6B, 0x03, 0x00, 0x31, 0x51, 0x30, 0x0A);
+    }
+
+    private void WriteRasterQr(Stream stream, AgentSettings settings, PrintDocumentBlock block)
+    {
+        var level = block.ErrorCorrection switch
+        {
+            48 => ErrorCorrectionLevel.L,
+            50 => ErrorCorrectionLevel.Q,
+            51 => ErrorCorrectionLevel.H,
+            _ => ErrorCorrectionLevel.M
+        };
+        var modules = new QRCodeWriter().encode(block.Content!.Trim(), BarcodeFormat.QR_CODE, 0, 0,
+            new Dictionary<EncodeHintType, object>
+            {
+                [EncodeHintType.CHARACTER_SET] = "UTF-8",
+                [EncodeHintType.ERROR_CORRECTION] = level,
+                [EncodeHintType.MARGIN] = 4
+            });
+        // The matrix already includes the four-module quiet zone. Keep whole printer dots per module.
+        var maxModuleSize = settings.ReceiptPrinter.MaxImageWidthDots / modules.Width;
+        if (maxModuleSize < 1)
+        {
+            throw new InvalidOperationException("The QR code does not fit the configured receipt width.");
+        }
+
+        var dots = Math.Clamp(block.ModuleSize ?? 5, 1, maxModuleSize);
+        using var bitmap = new Bitmap(modules.Width * dots, modules.Height * dots);
+        using (var graphics = Graphics.FromImage(bitmap))
+        {
+            graphics.Clear(Color.White);
+            for (var y = 0; y < modules.Height; y++)
+            {
+                for (var x = 0; x < modules.Width; x++)
+                {
+                    if (modules[x, y])
+                    {
+                        graphics.FillRectangle(Brushes.Black, x * dots, y * dots, dots, dots);
+                    }
+                }
+            }
+        }
+        _imageRenderer.WriteImage(stream, settings, bitmap, EscPosImageRenderer.MonochromeMode.Threshold180,
+            GetAlignment(block.Align ?? "center"));
     }
 
     private static void WriteBarcode(Stream stream, string content, string? barcodeType, int width)
