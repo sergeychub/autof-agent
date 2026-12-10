@@ -69,6 +69,9 @@ internal sealed class ReceiptPrinterSettings : PrinterEndpointSettings
     [JsonPropertyName("rasterQrCodes")]
     public bool RasterQrCodes { get; set; }
 
+    [JsonPropertyName("rasterQrModuleSize")]
+    public int? RasterQrModuleSize { get; set; }
+
     [JsonPropertyName("paperWidth")]
     public string PaperWidth { get; set; } = "58mm";
 
@@ -85,6 +88,7 @@ internal sealed class ReceiptPrinterSettings : PrinterEndpointSettings
             ImageCommandMode = ImageCommandMode,
             MaxImageWidthDots = MaxImageWidthDots,
             RasterQrCodes = RasterQrCodes,
+            RasterQrModuleSize = RasterQrModuleSize,
             PaperWidth = PaperWidth,
             CharacterEncoding = CharacterEncoding,
             FeedLinesAfterPrint = FeedLinesAfterPrint

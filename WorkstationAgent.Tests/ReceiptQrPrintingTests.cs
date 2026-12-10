@@ -20,18 +20,24 @@ public sealed class ReceiptQrPrintingTests
     [TestMethod]
     public void NativeQrRemainsTheDefault()
     {
-        var bytes = Build(new AgentSettings());
+        var settings = new AgentSettings();
+        settings.ReceiptPrinter.RasterQrModuleSize = 6;
+        var bytes = Build(settings, 3, 48);
         Assert.IsTrue(bytes.AsSpan().IndexOf(NativeCommand) >= 0);
         Assert.AreEqual(-1, bytes.AsSpan().IndexOf(ImageCommand));
     }
 
     [TestMethod]
-    public void RasterQrFitsThePaperAndPreservesThePayloadAndQuietZone()
+    [DataRow(0, 12, 50)]
+    [DataRow(6, 3, 48)]
+    public void RasterQrFitsThePaperAndPreservesThePayloadAndQuietZone(
+        int printerModuleSize, int documentModuleSize, int errorCorrection)
     {
         var settings = new AgentSettings();
         settings.ReceiptPrinter.RasterQrCodes = true;
+        settings.ReceiptPrinter.RasterQrModuleSize = printerModuleSize > 0 ? printerModuleSize : null;
         settings.ReceiptPrinter.MaxImageWidthDots = 384;
-        var bytes = Build(settings.Clone());
+        var bytes = Build(settings.Clone(), documentModuleSize, errorCorrection);
         var image = bytes.AsSpan().IndexOf(ImageCommand);
         Assert.IsTrue(image >= 3);
         Assert.AreEqual(-1, bytes.AsSpan().IndexOf(NativeCommand));
@@ -55,12 +61,16 @@ public sealed class ReceiptQrPrintingTests
         }
 
         CollectionAssert.AreEqual(Enumerable.Repeat((byte)255, width).ToArray(), pixels[..width]);
+        if (printerModuleSize > 0)
+        {
+            Assert.AreEqual(4 * printerModuleSize, Array.IndexOf(pixels, (byte)0) / width);
+        }
         var source = new RGBLuminanceSource(pixels, width, height, RGBLuminanceSource.BitmapFormat.Gray8);
         var result = new ZXing.QrCode.QRCodeReader().decode(new BinaryBitmap(new HybridBinarizer(source)));
         Assert.AreEqual(ReceiptUrl, result?.Text);
     }
 
-    private static byte[] Build(AgentSettings settings)
+    private static byte[] Build(AgentSettings settings, int documentModuleSize, int errorCorrection)
     {
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
         var builder = new EscPosDocumentBuilder(new EscPosImageRenderer());
@@ -70,7 +80,7 @@ public sealed class ReceiptQrPrintingTests
             [
                 new PrintDocumentBlock
                 {
-                    Type = "qr", Content = ReceiptUrl, Align = "right", ModuleSize = 12, ErrorCorrection = 50
+                    Type = "qr", Content = ReceiptUrl, Align = "right", ModuleSize = documentModuleSize, ErrorCorrection = errorCorrection
                 }
             ]
         });

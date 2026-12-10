@@ -153,7 +153,8 @@ internal sealed class EscPosDocumentBuilder
             throw new InvalidOperationException("The QR code does not fit the configured receipt width.");
         }
 
-        var dots = Math.Clamp(block.ModuleSize ?? 5, 1, maxModuleSize);
+        var requested = settings.ReceiptPrinter.RasterQrModuleSize ?? block.ModuleSize ?? 5;
+        var dots = Math.Clamp(requested, 1, maxModuleSize);
         using var bitmap = new Bitmap(modules.Width * dots, modules.Height * dots);
         using (var graphics = Graphics.FromImage(bitmap))
         {
