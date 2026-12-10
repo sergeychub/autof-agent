@@ -14,6 +14,8 @@ internal sealed class PrivatBankPosTerminalClient
     private readonly PosTerminalSettings _settings;
     private readonly FileLogger _logger;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly TaskCompletionSource<NetworkStream?> _purchaseSent =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
     private NetworkStream? _activeStream;
 
     public PrivatBankPosTerminalClient(PosTerminalSettings settings, FileLogger logger)
@@ -43,7 +45,7 @@ internal sealed class PrivatBankPosTerminalClient
                 facepay = "false",
                 subMerchant = string.Empty
             }
-        }, cancellationToken);
+        }, cancellationToken, isPurchase: true);
 
         return BuildResult(request.RequestId, response);
     }
@@ -63,33 +65,47 @@ internal sealed class PrivatBankPosTerminalClient
         return BuildResult(requestId, response);
     }
 
-    private async Task<JsonElement> SendAsync(object request, CancellationToken cancellationToken)
+    private async Task<JsonElement> SendAsync(object request, CancellationToken cancellationToken, bool isPurchase = false)
     {
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Max(1, _settings.TimeoutSeconds)));
 
         using var client = new TcpClient();
-        await client.ConnectAsync(_settings.Host, _settings.Port, timeoutCts.Token);
-        await using var stream = client.GetStream();
-
-        _activeStream = stream;
         try
         {
+            await client.ConnectAsync(_settings.Host, _settings.Port, timeoutCts.Token);
+            await using var stream = client.GetStream();
             await SendHandshakeAsync(stream, timeoutCts.Token);
             await Task.Delay(TimeSpan.FromSeconds(1), timeoutCts.Token);
-            return await SendAndReadAsync(stream, request, leadingNull: false, timeoutCts.Token);
+            await WriteDatagramAsync(stream, request, leadingNull: false, timeoutCts.Token);
+            if (!isPurchase)
+            {
+                return await ReadDatagramAsync(stream, timeoutCts.Token);
+            }
+
+            Volatile.Write(ref _activeStream, stream);
+            _purchaseSent.TrySetResult(stream);
+            return await ReadDatagramAsync(stream, timeoutCts.Token, ignoreInterruptAcknowledgement: true);
         }
         finally
         {
-            if (ReferenceEquals(_activeStream, stream))
+            if (isPurchase)
             {
-                _activeStream = null;
+                Volatile.Write(ref _activeStream, null);
+                _purchaseSent.TrySetResult(null);
             }
         }
     }
 
-    public async Task InterruptAsync(CancellationToken cancellationToken)
+    public async Task<bool> InterruptAsync(CancellationToken cancellationToken)
     {
+        // The interrupt belongs to this purchase connection and must follow the Purchase datagram.
+        var stream = await _purchaseSent.Task.WaitAsync(cancellationToken);
+        if (stream is null)
+        {
+            return false;
+        }
+
         var request = new
         {
             method = "ServiceMessage",
@@ -100,14 +116,7 @@ internal sealed class PrivatBankPosTerminalClient
             }
         };
 
-        var stream = _activeStream;
-        if (stream is not null)
-        {
-            await WriteDatagramAsync(stream, request, leadingNull: false, cancellationToken);
-            return;
-        }
-
-        await SendAsync(request, cancellationToken);
+        return await WriteDatagramAsync(stream, request, leadingNull: false, cancellationToken, activePurchaseOnly: true);
     }
 
     private async Task<JsonElement> SendHandshakeAsync(CancellationToken cancellationToken)
@@ -142,21 +151,28 @@ internal sealed class PrivatBankPosTerminalClient
         return await ReadDatagramAsync(stream, cancellationToken);
     }
 
-    private async Task WriteDatagramAsync(
+    private async Task<bool> WriteDatagramAsync(
         NetworkStream stream,
         object request,
         bool leadingNull,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool activePurchaseOnly = false)
     {
         var payload = JsonSerializer.Serialize(request, JsonOptions);
-        _logger.Info($"POS terminal send: {payload}");
         var bytes = BuildDatagram(payload, leadingNull);
 
         await _writeLock.WaitAsync(cancellationToken);
         try
         {
+            if (activePurchaseOnly && !ReferenceEquals(Volatile.Read(ref _activeStream), stream))
+            {
+                return false;
+            }
+
+            _logger.Info($"POS terminal send: {payload}");
             await stream.WriteAsync(bytes, cancellationToken);
             await stream.FlushAsync(cancellationToken);
+            return true;
         }
         finally
         {
@@ -164,7 +180,8 @@ internal sealed class PrivatBankPosTerminalClient
         }
     }
 
-    private async Task<JsonElement> ReadDatagramAsync(NetworkStream stream, CancellationToken cancellationToken)
+    private async Task<JsonElement> ReadDatagramAsync(
+        NetworkStream stream, CancellationToken cancellationToken, bool ignoreInterruptAcknowledgement = false)
     {
         var responseBytes = new List<byte>();
         var buffer = new byte[4096];
@@ -190,16 +207,31 @@ internal sealed class PrivatBankPosTerminalClient
                     continue;
                 }
 
-                return ParseResponse(responseBytes);
+                var response = ParseResponse(responseBytes);
+                if (!ignoreInterruptAcknowledgement || !IsInterruptAcknowledgement(response))
+                {
+                    return response;
+                }
+
+                responseBytes.Clear();
             }
         }
 
         if (responseBytes.Count > 0)
         {
-            return ParseResponse(responseBytes);
+            var response = ParseResponse(responseBytes);
+            if (!ignoreInterruptAcknowledgement || !IsInterruptAcknowledgement(response))
+            {
+                return response;
+            }
         }
 
         throw new TimeoutException("POS terminal did not return a complete JSON response.");
+    }
+
+    private static bool IsInterruptAcknowledgement(JsonElement response)
+    {
+        return string.Equals(ReadString(response, "method"), "ServiceMessage", StringComparison.OrdinalIgnoreCase);
     }
 
     private JsonElement ParseResponse(List<byte> responseBytes)

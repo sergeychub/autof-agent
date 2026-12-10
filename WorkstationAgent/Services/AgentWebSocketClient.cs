@@ -168,7 +168,7 @@ internal sealed class AgentWebSocketClient : IAsyncDisposable
 
         socket.On("pos:terminal:cancel", response =>
         {
-            _ = HandlePosTerminalCancelAsync(socket, response);
+            _ = HandlePosTerminalCancelAsync(response);
         });
 
         socket.On("scanner:job", response => _scannerJobs.Start(response.GetValue<JsonElement>()));
@@ -350,38 +350,22 @@ internal sealed class AgentWebSocketClient : IAsyncDisposable
         }
     }
 
-    private async Task HandlePosTerminalCancelAsync(SocketIOClient.SocketIO socket, SocketIOResponse response)
+    private async Task HandlePosTerminalCancelAsync(SocketIOResponse response)
     {
-        PosTerminalCancelRequest? request = null;
-
         try
         {
-            request = response.GetValue<PosTerminalCancelRequest>();
-            var requestId = string.IsNullOrWhiteSpace(request.RequestId)
-                ? Guid.NewGuid().ToString("N")
-                : request.RequestId;
-
+            var requestId = response.GetValue<PosTerminalCancelRequest>().RequestId;
+            if (string.IsNullOrWhiteSpace(requestId))
+            {
+                return;
+            }
             _logger.Info($"Received pos:terminal:cancel command. RequestId={requestId}");
-            var result = await _posTerminalService.CancelAsync(requestId, CancellationToken.None);
-            await socket.EmitAsync("pos:terminal:result", result);
-            _logger.Info($"pos:terminal:result sent after cancel. RequestId={requestId}, Status={result.Status}");
+            var sent = await _posTerminalService.CancelAsync(requestId, CancellationToken.None);
+            _logger.Info($"POS terminal interrupt sent={sent}. RequestId={requestId}");
         }
         catch (Exception ex)
         {
-            var fallbackRequestId = request?.RequestId;
-            if (string.IsNullOrWhiteSpace(fallbackRequestId))
-            {
-                fallbackRequestId = Guid.NewGuid().ToString("N");
-            }
-
             _logger.Error("Failed to process pos:terminal:cancel command.", ex);
-
-            await socket.EmitAsync("pos:terminal:result", new PosTerminalPurchaseResult
-            {
-                RequestId = fallbackRequestId,
-                Status = "error",
-                Message = ex.Message
-            });
         }
     }
 }

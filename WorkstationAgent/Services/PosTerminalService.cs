@@ -11,9 +11,7 @@ internal sealed class PosTerminalService
     private readonly SemaphoreSlim _operationLock = new(1, 1);
     private readonly object _activeOperationSync = new();
     private PrivatBankPosTerminalClient? _activeClient;
-    private CancellationTokenSource? _activeOperationCts;
     private string? _activeRequestId;
-    private string? _cancelledRequestId;
 
     public PosTerminalService(AgentSettings settings, FileLogger logger)
     {
@@ -47,26 +45,13 @@ internal sealed class PosTerminalService
             lock (_activeOperationSync)
             {
                 _activeClient = client;
-                _activeOperationCts = timeoutCts;
                 _activeRequestId = request.RequestId;
-                _cancelledRequestId = null;
             }
 
             return await client.PurchaseAsync(request, timeoutCts.Token);
         }
-        catch (OperationCanceledException)
+        catch (Exception ex) when (ex is OperationCanceledException or TimeoutException)
         {
-            if (string.Equals(_cancelledRequestId, request.RequestId, StringComparison.Ordinal))
-            {
-                return new PosTerminalPurchaseResult
-                {
-                    RequestId = request.RequestId,
-                    Status = "cancelled",
-                    ResponseCode = "1001",
-                    Message = "POS terminal payment cancelled."
-                };
-            }
-
             return new PosTerminalPurchaseResult
             {
                 RequestId = request.RequestId,
@@ -86,61 +71,29 @@ internal sealed class PosTerminalService
                 if (string.Equals(_activeRequestId, request.RequestId, StringComparison.Ordinal))
                 {
                     _activeClient = null;
-                    _activeOperationCts = null;
                     _activeRequestId = null;
-                    _cancelledRequestId = null;
                 }
             }
             _operationLock.Release();
         }
     }
 
-    public async Task<PosTerminalPurchaseResult> CancelAsync(string requestId, CancellationToken cancellationToken)
+    public async Task<bool> CancelAsync(string requestId, CancellationToken cancellationToken)
     {
         PrivatBankPosTerminalClient? client;
-        CancellationTokenSource? activeOperationCts;
-
         lock (_activeOperationSync)
         {
-            if (!string.Equals(_activeRequestId, requestId, StringComparison.Ordinal))
-            {
-                return new PosTerminalPurchaseResult
-                {
-                    RequestId = requestId,
-                    Status = "cancelled",
-                    ResponseCode = "1001",
-                    Message = "POS terminal payment cancellation requested."
-                };
-            }
-
-            client = _activeClient;
-            activeOperationCts = _activeOperationCts;
-            _cancelledRequestId = requestId;
+            client = string.Equals(_activeRequestId, requestId, StringComparison.Ordinal) ? _activeClient : null;
         }
 
-        try
+        if (client is null)
         {
-            if (client is not null)
-            {
-                await client.InterruptAsync(cancellationToken);
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.Error("POS terminal interrupt failed.", ex);
-        }
-        finally
-        {
-            activeOperationCts?.Cancel();
+            return false;
         }
 
-        return new PosTerminalPurchaseResult
-        {
-            RequestId = requestId,
-            Status = "cancelled",
-            ResponseCode = "1001",
-            Message = "POS terminal payment cancelled."
-        };
+        using var sendTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        sendTimeout.CancelAfter(TimeSpan.FromSeconds(6));
+        return await client.InterruptAsync(sendTimeout.Token);
     }
 
     private PrivatBankPosTerminalClient CreateClient()
