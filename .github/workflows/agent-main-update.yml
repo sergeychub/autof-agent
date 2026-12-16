@@ -3,9 +3,17 @@ name: Workstation Agent Main Update
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      stage_pilot:
+        description: 'Sign this main revision for isolated staging only. No shared release.'
+        type: boolean
+        default: false
+        required: false
   push:
     branches:
       - main
+    paths-ignore:
+      - '.github/workflows/agent-main-update.yml'
 
 jobs:
   build:
@@ -15,13 +23,18 @@ jobs:
 
     env:
       RUNTIME: win-x64
-      UPDATE_PUBLISH_URL: ${{ secrets.UPDATE_PUBLISH_URL }}
-      UPDATE_PUBLISH_TOKEN: ${{ secrets.UPDATE_PUBLISH_TOKEN }}
-      UPDATE_MANIFEST_PRIVATE_KEY: ${{ secrets.UPDATE_MANIFEST_PRIVATE_KEY }}
+      PILOT: ${{ github.event_name == 'workflow_dispatch' && inputs.stage_pilot && github.ref == 'refs/heads/main' }}
 
     steps:
+      - name: Refuse pilot signing outside main
+        if: github.event_name == 'workflow_dispatch' && inputs.stage_pilot && github.ref != 'refs/heads/main'
+        shell: pwsh
+        run: throw 'Pilot signing requires a reviewed main revision.'
+
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Test installer runner generation in Windows PowerShell 5.1
         shell: powershell
@@ -33,7 +46,7 @@ jobs:
           dotnet-version: 10.0.x
 
       - name: Guard update trust key
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || env.PILOT == 'true'
         shell: pwsh
         run: |
           if (Select-String -Path WorkstationAgent.Update/UpdateTrust.cs -Pattern 'REPLACE_WITH_UPDATE_MANIFEST_PUBLIC_KEY' -Quiet) {
@@ -45,7 +58,8 @@ jobs:
         run: |
           $shortSha = '${{ github.sha }}'.Substring(0, 12)
           $version = "0.1.${{ github.run_number }}+$shortSha"
-          $releaseId = "win-main-${{ github.run_number }}-$shortSha"
+          $kind = if ($env:PILOT -eq 'true') { 'pilot' } else { 'main' }
+          $releaseId = "win-$kind-${{ github.run_number }}-$shortSha"
           "AGENT_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
           "RELEASE_ID=$releaseId" | Out-File -FilePath $env:GITHUB_ENV -Append
           "SHORT_SHA=$shortSha" | Out-File -FilePath $env:GITHUB_ENV -Append
@@ -80,7 +94,9 @@ jobs:
           "PACKAGE_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Create signed manifest
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || env.PILOT == 'true'
+        env:
+          UPDATE_MANIFEST_PRIVATE_KEY: ${{ secrets.UPDATE_MANIFEST_PRIVATE_KEY }}
         shell: pwsh
         run: |
           if ([string]::IsNullOrWhiteSpace($env:UPDATE_MANIFEST_PRIVATE_KEY)) {
@@ -130,6 +146,9 @@ jobs:
 
       - name: Publish update to backend
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          UPDATE_PUBLISH_URL: ${{ secrets.UPDATE_PUBLISH_URL }}
+          UPDATE_PUBLISH_TOKEN: ${{ secrets.UPDATE_PUBLISH_TOKEN }}
         shell: pwsh
         run: |
           if ([string]::IsNullOrWhiteSpace($env:UPDATE_PUBLISH_URL) -or [string]::IsNullOrWhiteSpace($env:UPDATE_PUBLISH_TOKEN)) {
@@ -144,6 +163,23 @@ jobs:
               manifest = Get-Item -LiteralPath $env:MANIFEST_PATH
               artifact = Get-Item -LiteralPath $env:PACKAGE_PATH
             }
+
+      - name: Stage signed pilot without enabling rollout
+        if: env.PILOT == 'true'
+        shell: pwsh
+        env:
+          PILOT_TOKEN: ${{ secrets.WORKSTATION_AGENT_PILOT_PUBLISH_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:PILOT_TOKEN)) { throw 'No pilot credential configured.' }
+          $staged = Invoke-RestMethod -Method Post -MaximumRedirection 0 -Uri 'https://api.autof.com.ua/admin/workstation-agent/releases/pilot' -Headers @{ Authorization = "Bearer $env:PILOT_TOKEN" } -Form @{
+            manifest = Get-Item -LiteralPath $env:MANIFEST_PATH
+            artifact = Get-Item -LiteralPath $env:PACKAGE_PATH
+          }
+          if ($staged.staged -ne $true -or $staged.releaseId -cne $env:RELEASE_ID -or
+              $staged.sha256 -ne (Get-FileHash -Algorithm SHA256 -LiteralPath $env:PACKAGE_PATH).Hash) {
+            throw 'Server did not confirm this pilot archive.'
+          }
+          Write-Host "Staged $env:RELEASE_ID. Delivery requires separate approval."
 
       - name: Publish Windows installer release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -165,7 +201,7 @@ jobs:
           gh release create $env:RELEASE_ID $stableZip $env:MANIFEST_PATH scripts/install-latest.ps1 --target '${{ github.sha }}' --title "Windows Agent $env:AGENT_VERSION" --notes-file $notesPath --latest
           if ($LASTEXITCODE -ne 0) { throw 'GitHub release publication failed.' }
       - name: Upload package artifact
-        if: always()
+        if: always() && env.PILOT != 'true' && !inputs.stage_pilot
         uses: actions/upload-artifact@v4
         with:
           name: workstation-agent-${{ env.RUNTIME }}-${{ env.RELEASE_ID }}
